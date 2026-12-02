@@ -102,3 +102,65 @@ ALTER TABLE articles ADD COLUMN IF NOT EXISTS custom_publisher_note TEXT;
 -- "Price unavailable") instead of spinning forever.
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS prices_checked_at TIMESTAMPTZ;
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS price_fetch_error TEXT;
+
+-- ── Price catalog: Links.me, PRNews and Collaborator prices ──────────────────
+-- These three sources are no longer scraped. Each syncs from an uploaded
+-- CSV/TSV (or a Google Sheet) of magazine + price, and a price lookup is a
+-- table read. PressWhizz is absent on purpose: it has no catalog and is
+-- still fetched live.
+CREATE TABLE IF NOT EXISTS publisher_prices (
+    id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source     TEXT NOT NULL CHECK (source IN ('linksme', 'prnews', 'collaborator')),
+    domain     TEXT NOT NULL,          -- normalized: lowercase, no scheme/www/trailing slash
+    price      NUMERIC(10, 2) NOT NULL,
+    currency   TEXT,                   -- USD for Links.me and PRNews, EUR for Collaborator
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (source, domain)
+);
+
+CREATE INDEX IF NOT EXISTS publisher_prices_domain_idx ON publisher_prices (domain);
+
+-- One row per source: where it was loaded from and how the last load went.
+CREATE TABLE IF NOT EXISTS publisher_price_sheets (
+    source         TEXT PRIMARY KEY CHECK (source IN ('linksme', 'prnews', 'collaborator')),
+    sheet_url      TEXT,
+    source_label   TEXT,               -- the uploaded file's name, or the sheet's URL
+    last_synced_at TIMESTAMPTZ,
+    row_count      INTEGER,
+    last_error     TEXT,
+    status         TEXT NOT NULL DEFAULT 'ok'
+                       CHECK (status IN ('ok', 'syncing', 'error')),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- A bulk Price Check that runs in the background. The work outlives the
+-- request that started it, so its progress and result live here.
+CREATE TABLE IF NOT EXISTS price_check_runs (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    urls        JSONB NOT NULL,
+    total       INTEGER NOT NULL,
+    completed   INTEGER NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL DEFAULT 'running'
+                    CHECK (status IN ('running', 'done', 'error')),
+    results     JSONB,
+    sheet_url   TEXT,
+    error       TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS price_check_runs_created_idx
+    ON price_check_runs (created_at DESC);
+
+-- RLS: these three are reached only by the FastAPI backend, which uses the
+-- service_role key and so bypasses RLS. The frontend, which holds the public
+-- anon key, never queries them. With RLS on and NO policy the default is
+-- deny, which is exactly what is wanted: anyone holding the anon key — it
+-- ships inside the frontend bundle and is readable by any visitor — is shut
+-- out of all of it, the 355,662-row price catalog included.
+--
+-- Deliberately not FORCE ROW LEVEL SECURITY, which would also apply to the
+-- table owner and is not needed here.
+ALTER TABLE publisher_prices       ENABLE ROW LEVEL SECURITY;
+ALTER TABLE publisher_price_sheets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE price_check_runs       ENABLE ROW LEVEL SECURITY;
